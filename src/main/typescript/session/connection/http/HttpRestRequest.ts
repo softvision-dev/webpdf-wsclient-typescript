@@ -120,12 +120,16 @@ export class HttpRestRequest {
 			this.requestConfig.responseEncoding = "utf8";
 		}
 
+		// -1 is axios' own value for "unlimited" (for both limits).
 		if (typeof this.requestConfig.maxContentLength === "undefined") {
-			this.requestConfig.maxContentLength = Infinity;
+			this.requestConfig.maxContentLength = -1;
 		}
 
+		// Do not replace -1 with Infinity: for any value above -1, axios 1.21 and later count a streamed
+		// request body through an additional stream, which never ends for the Node.js form-data body. The
+		// request is then never completed, so a redirect answering an upload is never followed.
 		if (typeof this.requestConfig.maxBodyLength === "undefined") {
-			this.requestConfig.maxBodyLength = Infinity;
+			this.requestConfig.maxBodyLength = -1;
 		}
 
 		if (typeof this.requestConfig.headers === "undefined") {
