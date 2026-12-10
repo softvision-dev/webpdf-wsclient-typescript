@@ -1,3 +1,6 @@
+import {AxiosInstance} from "axios";
+import {AnonymousAuthProvider, RestWebServiceSession, SessionContext, WebServiceProtocol} from "../../../main/typescript";
+
 /**
  * Captured shape of the last HTTP request issued through a stub session created by {@link createStubSession}.
  */
@@ -62,11 +65,7 @@ export function createStubSession(
 			}
 			return url;
 		},
-		getAuthProvider: (): any => ({
-			provide: async (): Promise<any> => ({
-				getAuthHeader: (): any => ({Authorization: "Bearer TEST"})
-			})
-		}),
+		getAuthProvider: createBearerAuthProvider,
 		getHttpClient: (): any => ({
 			request: async (config: any): Promise<any> => {
 				captured.method = config.method;
@@ -91,6 +90,49 @@ export function createStubSession(
 				}
 				return {status: 200, headers: {"content-type": "application/json"}, data: answer};
 			}
+		})
+	};
+}
+
+/**
+ * Builds a stub RestSession that sends its requests to a real HTTP endpoint, for code that must run through the
+ * genuine transport (the axios HTTP adapter with redirect handling and the library's default {@code FormData}).
+ * URL resolution and the HTTP client are taken from a real {@link RestWebServiceSession} for the given server URL,
+ * so the requests use exactly the axios instance the library builds for every REST session. Authorization uses the
+ * same fixed bearer provider as {@link createStubSession} ({@code Authorization: Bearer TEST}), so no login round
+ * trip is needed and the endpoint only has to answer the requests under test.
+ *
+ * Kept API-identical to the helper of the same name on the newer line. This line's {@link SessionContext} has no
+ * request timeout, so the timeout is set on the session's own axios instance instead.
+ *
+ * @param serverUrl      The webPDF base URL the session shall address (for example {@code http://127.0.0.1:1234/webPDF}).
+ * @param requestTimeout The request timeout in milliseconds, so that a request that never completes fails in
+ *                       bounded time instead of hanging.
+ * @return The stub session, to be passed where a RestSession is expected.
+ */
+export function createHttpStubSession(serverUrl: URL, requestTimeout: number): any {
+	let sessionContext: SessionContext = new SessionContext(WebServiceProtocol.REST, serverUrl);
+	// Constructing the session sends no request; only its URL resolution and HTTP client are used.
+	let session: RestWebServiceSession = new RestWebServiceSession(sessionContext, new AnonymousAuthProvider());
+	let httpClient: AxiosInstance = session.getHttpClient();
+	httpClient.defaults.timeout = requestTimeout;
+
+	return {
+		getURL: (subPath: string, parameters?: URLSearchParams): URL => session.getURL(subPath, parameters),
+		getAuthProvider: createBearerAuthProvider,
+		getHttpClient: (): AxiosInstance => httpClient
+	};
+}
+
+/**
+ * Creates the auth provider of the stub sessions: it authorizes every request with {@code Authorization: Bearer TEST}.
+ *
+ * @return The stub auth provider.
+ */
+function createBearerAuthProvider(): any {
+	return {
+		provide: async (): Promise<any> => ({
+			getAuthHeader: (): any => ({Authorization: "Bearer TEST"})
 		})
 	};
 }

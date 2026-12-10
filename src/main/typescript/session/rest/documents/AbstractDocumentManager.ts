@@ -17,6 +17,7 @@ import {HttpMethod, HttpRestRequest} from "../../connection";
 import {ClientResultException, WsclientErrors} from "../../../exception";
 import {DataFormats} from "../../DataFormat";
 import {AxiosProgressEvent} from "axios";
+import type NodeFormData from "form-data";
 import {RestDocumentState} from "./RestDocumentState";
 import {wsclientConfiguration} from "../../../configuration";
 
@@ -191,7 +192,7 @@ export abstract class AbstractDocumentManager<T_REST_DOCUMENT extends RestDocume
 		abortSignal?: AbortSignal
 	}): Promise<T_REST_DOCUMENT> {
 		let formData: FormData = new wsclientConfiguration.FormData();
-		formData.append('filedata', data as any, fileName);
+		this.appendUploadData(formData, data, fileName);
 
 		let searchParams: URLSearchParams = new URLSearchParams();
 		searchParams.set("history", String(this.isDocumentHistoryActive()));
@@ -438,6 +439,56 @@ export abstract class AbstractDocumentManager<T_REST_DOCUMENT extends RestDocume
 		} catch (ex: any) {
 			throw new ClientResultException(WsclientErrors.XML_OR_JSON_CONVERSION_FAILURE, ex);
 		}
+	}
+
+	/**
+	 * <p>
+	 * Appends the file data of an upload as the {@code filedata} part of the given multipart form.
+	 * </p>
+	 * <p>
+	 * Under Node.js the form is a stream of the form-data package, an old-style stream: when all of its parts are held
+	 * in memory, it emits its whole content and its end synchronously within {@code pipe()}. With an upload progress
+	 * callback, axios routes the request body through {@code stream.pipeline}, which attaches its end listener only
+	 * after {@code pipe()} and so misses that end: the request is never completed, and the {@code 303 See Other}
+	 * answering the upload is never followed. A non-empty Node.js {@link Buffer} is therefore appended as a readable
+	 * stream of its bytes, together with its length: the stream delivers its data asynchronously, while the part
+	 * headers, the {@code Content-Length} and the request body stay byte for byte the same. Any other data, and a form
+	 * or a runtime without these capabilities (such as a browser), is appended unchanged.
+	 * </p>
+	 * <p>
+	 * An empty {@link Buffer} is appended unchanged as well: form-data takes a known length of 0 for an unknown one, so
+	 * the request would lose its {@code Content-Length} and be sent chunked. Uploading an empty {@link Buffer} with a
+	 * progress callback therefore still does not complete when the server redirects.
+	 * </p>
+	 * <p>
+	 * This works around the interplay of {@code stream.pipeline} with old-style streams, seen up to axios 1.22.0,
+	 * form-data 4.0.7 and Node.js 24; it can be removed once axios no longer routes such a stream through
+	 * {@code stream.pipeline}, or once {@code stream.pipeline} keeps the end of a stream that ends within
+	 * {@code pipe()}.
+	 * </p>
+	 *
+	 * @param formData The multipart form to append the file data to.
+	 * @param data     The file data handed over by the caller.
+	 * @param fileName The file name of the uploaded document.
+	 */
+	private appendUploadData(formData: FormData, data: Blob, fileName: string): void {
+		let nodeFormData: NodeFormData = formData as unknown as NodeFormData;
+		let canStream: boolean = typeof nodeFormData.getHeaders === "function" &&
+			typeof Buffer !== "undefined" && Buffer.isBuffer(data) && data.length > 0 &&
+			typeof process !== "undefined" && typeof process.getBuiltinModule === "function";
+
+		if (!canStream) {
+			formData.append('filedata', data as any, fileName);
+			return;
+		}
+
+		let bytes: Buffer = data as unknown as Buffer;
+		let nodeStream: typeof import("node:stream") = process.getBuiltinModule("node:stream");
+		nodeFormData.append(
+			'filedata',
+			nodeStream.Readable.from([bytes], {objectMode: false}),
+			{filename: fileName, knownLength: bytes.length}
+		);
 	}
 
 	/**
