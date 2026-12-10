@@ -1,7 +1,8 @@
 import {expect} from "chai";
 import {after, afterEach, before, it, suite} from "mocha";
 import {AddressInfo} from "node:net";
-import {createServer, IncomingMessage, Server, ServerResponse} from "node:http";
+import {createServer, IncomingHttpHeaders, IncomingMessage, Server, ServerResponse} from "node:http";
+import {AxiosProgressEvent} from "axios";
 import {models, RestWebServiceDocument, RestWebServiceDocumentManager} from "../../../main/typescript/index.js";
 import {createHttpStubSession} from "./StubRestSession.js";
 
@@ -22,7 +23,21 @@ const DOCUMENT_ID: string = "4f1c2b7e-redirect";
 interface ReceivedRequest {
 	method: string;
 	path: string;
+	headers: IncomingHttpHeaders;
 	body: Buffer;
+}
+
+/**
+ * Asserts that an upload was sent with a fixed length: it announces its size in {@code Content-Length}, matching
+ * the body the server received, it is not chunked, and its body carries the complete file content.
+ *
+ * @param upload  The upload request as the server received it.
+ * @param content The file content that was uploaded.
+ */
+function expectCompleteFixedLengthUpload(upload: ReceivedRequest, content: Buffer): void {
+	expect(upload.headers["content-length"]).to.equal(String(upload.body.length));
+	expect(upload.headers["transfer-encoding"]).to.equal(undefined);
+	expect(upload.body.indexOf(content)).to.be.at.least(0);
 }
 
 /**
@@ -46,7 +61,12 @@ class RedirectingDocumentServer {
 			request.on("end", (): void => {
 				let path: string = new URL(request.url as string, "http://localhost").pathname;
 				let body: Buffer = Buffer.concat(chunks);
-				this.received.push({method: request.method as string, path: path, body: body});
+				this.received.push({
+					method: request.method as string,
+					path: path,
+					headers: request.headers,
+					body: body
+				});
 				this.answer(request.method as string, path, body, response);
 			});
 		});
@@ -143,6 +163,60 @@ suite("RestDocumentManagerRedirectTest", function (): void {
 			expect(upload.method).to.equal("POST");
 			expect(upload.path).to.equal("/webPDF/rest/documents");
 			expect(upload.body.toString("latin1")).to.contain("%PDF-1.7 upload").and.to.contain("contract.pdf");
+			expectCompleteFixedLengthUpload(upload, payload);
+			expect(server.received[1].method).to.equal("GET");
+			expect(server.received[1].path).to.equal("/webPDF/rest/documents/" + DOCUMENT_ID + "/info");
+		});
+
+	it("uploadDocument with a progress callback follows the 303 answer of the upload and reports upload progress",
+		async function (): Promise<void> {
+			let manager: RestWebServiceDocumentManager =
+				new RestWebServiceDocumentManager(createHttpStubSession(serverUrl, REQUEST_TIMEOUT_MILLIS));
+			// Several hundred KiB of varying bytes, so the body spans many socket writes like a real file does and
+			// a truncated or reordered body cannot contain the complete content.
+			let payload: Buffer = Buffer.alloc(384 * 1024);
+			for (let index: number = 0; index < payload.length; index++) {
+				payload[index] = index % 251;
+			}
+			let progressEvents: Array<AxiosProgressEvent> = [];
+
+			let document: RestWebServiceDocument = await manager.uploadDocument(
+				payload as unknown as Blob,
+				"contract.pdf",
+				{
+					onProgress: (event: AxiosProgressEvent): void => {
+						progressEvents.push(event);
+					}
+				}
+			);
+
+			expect(document.getDocumentId()).to.equal(DOCUMENT_ID);
+			expect(manager.containsDocument(DOCUMENT_ID)).to.equal(true);
+			let upload: ReceivedRequest = server.received[0];
+			expect(upload.method).to.equal("POST");
+			expect(upload.path).to.equal("/webPDF/rest/documents");
+			expectCompleteFixedLengthUpload(upload, payload);
+			expect(server.received[1].method).to.equal("GET");
+			expect(server.received[1].path).to.equal("/webPDF/rest/documents/" + DOCUMENT_ID + "/info");
+			expect(progressEvents.length).to.be.at.least(1);
+		});
+
+	it("uploadDocument of an empty file follows the 303 answer of the upload and sends the upload with a fixed length",
+		async function (): Promise<void> {
+			let manager: RestWebServiceDocumentManager =
+				new RestWebServiceDocumentManager(createHttpStubSession(serverUrl, REQUEST_TIMEOUT_MILLIS));
+			let payload: Buffer = Buffer.alloc(0);
+
+			let document: RestWebServiceDocument =
+				await manager.uploadDocument(payload as unknown as Blob, "contract.pdf");
+
+			expect(document.getDocumentId()).to.equal(DOCUMENT_ID);
+			let upload: ReceivedRequest = server.received[0];
+			expect(upload.method).to.equal("POST");
+			expect(upload.path).to.equal("/webPDF/rest/documents");
+			// An empty content is contained in any body, so only the file part itself shows that the upload is whole.
+			expectCompleteFixedLengthUpload(upload, payload);
+			expect(upload.body.toString("latin1")).to.contain("filename=\"contract.pdf\"");
 			expect(server.received[1].method).to.equal("GET");
 			expect(server.received[1].path).to.equal("/webPDF/rest/documents/" + DOCUMENT_ID + "/info");
 		});
